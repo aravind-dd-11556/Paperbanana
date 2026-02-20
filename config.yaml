@@ -1,0 +1,18 @@
+ollama:
+  host: "http://localhost:11434"
+  vision_model: "qwen3-vl:235b-instruct-cloud"    # Retriever, Stylist, Critic (vision)
+  planner_model: "qwen3-vl:235b-instruct-cloud"   # Planner (vision + reasoning)
+  coder_model: "qwen3-coder:480b-cloud"            # Visualizer statistical code gen
+
+google:
+  api_key: "${GOOGLE_API_KEY}"
+  imagen_model: "imagen-4.0-generate-001"
+
+pipeline:
+  retriever_top_n: 3
+  critic_max_rounds: 3
+  output_dir: "./outputs"
+  diagram_type: "auto"
+
+visualizer:
+  aspect_ratio: "16:9"
