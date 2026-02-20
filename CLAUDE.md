@@ -205,6 +205,3 @@ The `subject` param controls the header label (`PaperBanana · NEET Biology`). A
 - `encode_image_base64()` only accepts `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`. Other formats raise `ValueError`.
 - NEET subjects must be one of `"Biology"`, `"Physics"`, `"Chemistry"` — checked at `run()` entry.
 
-## Integration with NEET-RAG
-
-PaperBanana's outputs can be consumed by the NEET-RAG system at `/Users/aravind-11556/Documents/NEET-RAG/`. The questions JSON and diagram PNG can be passed to `generate_neet_pdf()` and then used in test session generation via NEET-RAG's `TestService`.
