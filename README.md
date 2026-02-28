@@ -22,6 +22,20 @@ Question Text  →  NEET Planner  →  NEET Stylist  →  Visualizer  →  NEET 
 
 Both pipelines run a **Critic feedback loop** (up to 3 rounds) where a vision model checks the generated image and refines the prompt if the diagram doesn't match the description.
 
+**Analyze mode** — extract a detailed textual representation from any image using a vision LLM:
+
+```
+Image  →  ImageAnalyzerAgent (VLM)  →  Structured JSON (elements, connections, colors, layout, spatial description)
+```
+
+**ML Analyze mode** — same output, but using pure classical ML/CV algorithms (no AI/LLM calls):
+
+```
+Image  →  MLImageAnalyzerAgent (OpenCV + scikit-learn + Tesseract OCR)  →  Structured JSON
+```
+
+The ML analyzer uses adaptive thresholding, contour detection, KMeans color clustering, Hough line transforms, HSV color segmentation, and pytesseract OCR to produce a textual representation detailed enough for an LLM to recreate the original image.
+
 ---
 
 ## Quick Reference
@@ -45,6 +59,12 @@ python main.py --input paper.pdf --refs ./references/
 # Research — force statistical (Matplotlib) diagram
 python main.py --input paper.pdf --diagram-type statistical
 
+# Analyze — image → text (AI/VLM)
+python main.py --mode analyze --input diagram.png
+
+# ML Analyze — image → text (no AI, pure ML/CV)
+python main.py --mode mlanalyse --input screenshot.png --verbose
+
 # Any mode — debug output
 python main.py --mode neet --text "..." --verbose
 ```
@@ -53,7 +73,7 @@ python main.py --mode neet --text "..." --verbose
 
 ## Architecture
 
-Five specialised agents, each with a focused role:
+Seven specialised agents, each with a focused role:
 
 | Agent | Model | Role |
 |-------|-------|------|
@@ -62,6 +82,8 @@ Five specialised agents, each with a focused role:
 | **Stylist** | `qwen3-vl:235b-instruct-cloud` | Synthesises color palette, shapes, typography from reference images |
 | **Visualizer** | Google Imagen `imagen-4.0-generate-001` / `qwen3-coder:480b-cloud` | Generates PNG via Imagen API (methodology) or Matplotlib subprocess (statistical) |
 | **Critic** | `qwen3-vl:235b-instruct-cloud` | Compares the generated image against the source description; returns refinement feedback |
+| **ImageAnalyzer** | `qwen3-vl:235b-instruct-cloud` | Vision LLM image → structured textual representation |
+| **MLImageAnalyzer** | OpenCV + scikit-learn + Tesseract | Pure ML/CV image → structured textual representation (no LLM) |
 
 ---
 
@@ -70,6 +92,7 @@ Five specialised agents, each with a focused role:
 - Python 3.10+
 - [Ollama](https://ollama.com) running locally (`ollama serve`) with cloud model access
 - Google Gemini API key (for Imagen image generation)
+- [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) binary installed (for `mlanalyse` mode)
 
 ---
 
@@ -150,12 +173,39 @@ Output files (in `./outputs/`):
 diagram_20260219_214414_r1.png       ← diagram
 ```
 
+### Analyze Mode
+
+Extract a structured textual representation from any image using a vision LLM:
+
+```bash
+# Basic analysis
+python main.py --mode analyze --input diagram.png
+
+# Custom output directory
+python main.py --mode analyze --input chart.jpg --output ./analysis/
+```
+
+### ML Analyze Mode
+
+Same structured output, but using pure classical ML/CV — no LLM, no API keys, fully offline:
+
+```bash
+# Analyze a screenshot
+python main.py --mode mlanalyse --input screenshot.png
+
+# With debug logging (shows detection scores, contour counts, etc.)
+python main.py --mode mlanalyse --input diagram.png --verbose
+```
+
+The ML analyzer classifies images into 7 types (chart, diagram, screenshot, document, table, code, meme/text) and dispatches to a specialised strategy for each. Screenshots get a hierarchical band → column → cell layout parser; diagrams get nested contour detection with parent-child hierarchy.
+
 ### All Options
 
 ```
 Options:
-  -m, --mode [research|neet]     Pipeline mode (default: research)
-  -i, --input FILE               Path to a PDF or .txt file
+  -m, --mode [research|neet|analyze|mlanalyse]
+                                 Pipeline mode (default: research)
+  -i, --input FILE               Path to a PDF, .txt, or image file
   -t, --text TEXT                Raw text / question string
   -r, --refs FOLDER              [research] Folder of reference images
   -o, --output DIR               Output directory (default: ./outputs/)
@@ -243,6 +293,19 @@ diagram_path = pipeline.run(
 print(diagram_path)
 ```
 
+```python
+from pathlib import Path
+from paperbanana.agents.ml_image_analyzer import MLImageAnalyzerAgent
+
+# ML Image Analysis (no LLM, fully offline)
+analyzer = MLImageAnalyzerAgent(n_colors=6)
+result = analyzer.run(Path("screenshot.png"))
+print(result["diagram_type"])                   # e.g. "ui_screenshot"
+print(result["full_textual_representation"])    # detailed page layout
+print(result["elements"])                       # list of detected elements
+print(result["connections"])                    # element relationships
+```
+
 ---
 
 ## Project Structure
@@ -265,7 +328,9 @@ PaperBanana/
 │   │   ├── stylist.py               # Style synthesis
 │   │   ├── visualizer.py            # Imagen API + Matplotlib runner
 │   │   ├── critic.py                # VLM alignment checker
-│   │   └── question_generator.py    # NEET MCQ generation
+│   │   ├── question_generator.py    # NEET MCQ generation
+│   │   ├── image_analyzer.py        # VLM image → text analyzer
+│   │   └── ml_image_analyzer.py     # Pure ML/CV image → text analyzer
 │   │
 │   ├── models/
 │   │   ├── schemas.py               # Pydantic data models
@@ -300,6 +365,7 @@ LLM-generated Matplotlib code (statistical diagram mode) is validated before exe
 | `No extractable text found` | Scanned PDF (image-based) | Convert to text first or use `--text` |
 | `Generated code imports blocked module` | LLM tried to import a dangerous module | Retry; the Critic loop will refine the prompt |
 | Ollama connection refused | Ollama not running | Run `ollama serve` in a separate terminal |
+| `TesseractNotFoundError` | Tesseract binary not installed | `brew install tesseract` (macOS) or `apt install tesseract-ocr` (Linux) |
 
 ---
 

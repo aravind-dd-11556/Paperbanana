@@ -49,6 +49,26 @@ class CriticFeedback(BaseModel):
 
 # ── NEET-specific schemas ────────────────────────────────────────────────────
 
+class ImageAnalysisElement(BaseModel):
+    name: str
+    shape: str
+    position: str
+    color: str = ""
+    size: str = ""
+
+
+class ImageAnalysis(BaseModel):
+    diagram_type: str
+    title: str
+    layout: str
+    elements: list[ImageAnalysisElement]
+    connections: list[str]
+    text_content: list[str]
+    color_palette: list[str]
+    spatial_description: str
+    full_textual_representation: str
+
+
 class NEETDiagramDescription(BaseModel):
     raw_description: str
     structures_to_label: list[str]

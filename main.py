@@ -13,6 +13,14 @@ Usage examples:
   # NEET Biology mode
   python main.py --mode neet --text "Draw and label the structure of a nephron"
   python main.py --mode neet --text "Show the stages of mitosis" --questions 8
+
+  # Analyze mode — extract textual representation from an image (AI/VLM)
+  python main.py --mode analyze --input diagram.png
+  python main.py --mode analyze --input chart.jpg --output ./outputs/
+
+  # ML Analyze mode — extract textual representation using ML algorithms (no AI)
+  python main.py --mode mlanalyse --input diagram.png
+  python main.py --mode mlanalyse --input chart.jpg --verbose
 """
 import json
 import sys
@@ -73,10 +81,10 @@ def resolve_text(input_file, raw_text, is_neet: bool) -> str:
 @click.command()
 @click.option(
     "--mode", "-m",
-    type=click.Choice(["research", "neet"]),
+    type=click.Choice(["research", "neet", "analyze", "mlanalyse"]),
     default="research",
     show_default=True,
-    help="Pipeline mode: 'research' for methodology diagrams, 'neet' for NEET Biology.",
+    help="Pipeline mode: 'research' | 'neet' | 'analyze' (AI) | 'mlanalyse' (ML, no AI).",
 )
 @click.option(
     "--input", "-i", "input_file",
@@ -140,6 +148,19 @@ def main(
 ):
     """PaperBanana: Academic diagram generator. Use --mode neet for NEET Biology."""
     setup_logger("paperbanana", verbose=verbose)
+
+    if mode in ("analyze", "mlanalyse"):
+        if not input_file:
+            console.print(
+                f"[bold red]Error:[/bold red] --mode {mode} requires --input <image_file>"
+            )
+            sys.exit(1)
+        if mode == "mlanalyse":
+            _run_mlanalyse(input_file, output_dir, verbose)
+        else:
+            _run_analyze(input_file, output_dir, config_path, verbose)
+        return
+
     source_text = resolve_text(input_file, raw_text, is_neet=(mode == "neet"))
 
     if mode == "neet":
@@ -195,6 +216,216 @@ def _run_neet(source_text, output_dir, config_path, num_questions, verbose, expo
         sys.exit(1)
     except Exception as e:
         console.print(f"[bold red]NEET Pipeline failed:[/bold red] {e}")
+        if verbose:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+
+
+def _run_analyze(input_file, output_dir, config_path, verbose):
+    from paperbanana.utils.image_utils import SUPPORTED_EXTENSIONS  # noqa: PLC0415
+
+    console.print(
+        Panel(
+            "[bold magenta]PaperBanana Analyze Mode[/bold magenta]  |  "
+            "Image → Textual Representation",
+            expand=False,
+        )
+    )
+
+    suffix = input_file.suffix.lower()
+    if suffix not in SUPPORTED_EXTENSIONS:
+        console.print(
+            f"[bold red]Unsupported image type:[/bold red] {suffix}. "
+            f"Supported: {sorted(SUPPORTED_EXTENSIONS)}"
+        )
+        sys.exit(1)
+
+    try:
+        from paperbanana.agents.image_analyzer import ImageAnalyzerAgent  # noqa: PLC0415
+        from paperbanana.utils.config_loader import load_config  # noqa: PLC0415
+
+        config = load_config(config_path)
+        client = __import__("ollama").Client(host=config["ollama"]["host"])
+        analyzer = ImageAnalyzerAgent(
+            client=client,
+            model=config["ollama"]["vision_model"],
+        )
+        analysis = analyzer.run(input_file)
+
+        # Save JSON output
+        output_dir = output_dir or Path(config["pipeline"]["output_dir"])
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        from datetime import datetime  # noqa: PLC0415
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        json_path = output_dir / f"analysis_{timestamp}.json"
+        json_path.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+
+        # Display results
+        console.print(
+            Panel(
+                f"[bold green]Analysis Complete![/bold green]\n"
+                f"[bold]Type:[/bold]     {analysis.diagram_type}\n"
+                f"[bold]Title:[/bold]    {analysis.title}\n"
+                f"[bold]Layout:[/bold]   {analysis.layout}\n"
+                f"[bold]Elements:[/bold] {len(analysis.elements)}\n"
+                f"[bold]Connections:[/bold] {len(analysis.connections)}\n"
+                f"[bold]Colors:[/bold]   {', '.join(analysis.color_palette[:6])}\n"
+                f"[bold]Saved:[/bold]    [cyan]{json_path}[/cyan]",
+                expand=False,
+            )
+        )
+
+        # Print textual representation
+        console.print("\n[bold]Full Textual Representation:[/bold]\n")
+        console.print(Panel(analysis.full_textual_representation, expand=True))
+
+        # Print elements table
+        if analysis.elements:
+            table = Table(title="Detected Elements", show_lines=True)
+            table.add_column("#", style="dim", width=4)
+            table.add_column("Name", style="bold")
+            table.add_column("Shape")
+            table.add_column("Position")
+            table.add_column("Color")
+            for i, elem in enumerate(analysis.elements, 1):
+                table.add_row(
+                    str(i), elem.name, elem.shape, elem.position, elem.color
+                )
+            console.print(table)
+
+        # Print connections
+        if analysis.connections:
+            console.print("\n[bold]Connections:[/bold]")
+            for conn in analysis.connections:
+                console.print(f"  → {conn}")
+
+        # Print all text found in image
+        if analysis.text_content:
+            console.print("\n[bold]Text Content (reading order):[/bold]")
+            for txt in analysis.text_content:
+                console.print(f"  • {txt}")
+
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted by user.[/yellow]")
+        sys.exit(1)
+    except Exception as e:
+        console.print(f"[bold red]Analyze failed:[/bold red] {e}")
+        if verbose:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+
+
+def _run_mlanalyse(input_file, output_dir, verbose):
+    from paperbanana.utils.image_utils import SUPPORTED_EXTENSIONS  # noqa: PLC0415
+
+    console.print(
+        Panel(
+            "[bold yellow]PaperBanana ML Analyze[/bold yellow]  |  "
+            "Image → Text via ML Algorithms (OpenCV + OCR + KMeans)",
+            expand=False,
+        )
+    )
+
+    suffix = input_file.suffix.lower()
+    if suffix not in SUPPORTED_EXTENSIONS:
+        console.print(
+            f"[bold red]Unsupported image type:[/bold red] {suffix}. "
+            f"Supported: {sorted(SUPPORTED_EXTENSIONS)}"
+        )
+        sys.exit(1)
+
+    try:
+        from paperbanana.agents.ml_image_analyzer import MLImageAnalyzerAgent  # noqa: PLC0415
+        from paperbanana.models.schemas import ImageAnalysis  # noqa: PLC0415
+
+        analyzer = MLImageAnalyzerAgent()
+        result = analyzer.run(input_file)
+
+        # Build the same Pydantic model for consistency
+        analysis = ImageAnalysis(
+            diagram_type=result["diagram_type"],
+            title=result["title"],
+            layout=result["layout"],
+            elements=result["elements"],
+            connections=result["connections"],
+            text_content=result["text_content"],
+            color_palette=result["color_palette"],
+            spatial_description=result["spatial_description"],
+            full_textual_representation=result["full_textual_representation"],
+        )
+
+        # Save JSON output
+        output_dir = output_dir or Path("./outputs")
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        from datetime import datetime  # noqa: PLC0415
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        json_path = output_dir / f"mlanalysis_{timestamp}.json"
+        json_path.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+
+        # Display results
+        console.print(
+            Panel(
+                f"[bold green]ML Analysis Complete![/bold green]\n"
+                f"[bold]Method:[/bold]  OpenCV + KMeans + OCR (no AI/LLM)\n"
+                f"[bold]Type:[/bold]    {analysis.diagram_type}\n"
+                f"[bold]Title:[/bold]   {analysis.title}\n"
+                f"[bold]Layout:[/bold]  {analysis.layout}\n"
+                f"[bold]Elements:[/bold] {len(analysis.elements)}\n"
+                f"[bold]Connections:[/bold] {len(analysis.connections)}\n"
+                f"[bold]OCR texts:[/bold] {len(analysis.text_content)}\n"
+                f"[bold]Colors:[/bold]  {', '.join(analysis.color_palette[:6])}\n"
+                f"[bold]Saved:[/bold]   [cyan]{json_path}[/cyan]",
+                expand=False,
+            )
+        )
+
+        # Print full textual representation
+        console.print("\n[bold]Full Textual Representation (ML):[/bold]\n")
+        console.print(Panel(analysis.full_textual_representation, expand=True))
+
+        # Print elements table
+        if analysis.elements:
+            table = Table(title="Detected Elements (Contour Analysis)", show_lines=True)
+            table.add_column("#", style="dim", width=4)
+            table.add_column("Name", style="bold")
+            table.add_column("Shape")
+            table.add_column("Position")
+            table.add_column("Color")
+            table.add_column("Size")
+            for i, elem in enumerate(analysis.elements, 1):
+                table.add_row(
+                    str(i), elem.name, elem.shape,
+                    elem.position, elem.color, elem.size,
+                )
+            console.print(table)
+
+        # Print connections
+        if analysis.connections:
+            console.print("\n[bold]Inferred Connections (proximity):[/bold]")
+            for conn in analysis.connections:
+                console.print(f"  → {conn}")
+
+        # Print OCR text
+        if analysis.text_content:
+            console.print("\n[bold]OCR Text Content:[/bold]")
+            for txt in analysis.text_content:
+                console.print(f"  • {txt}")
+
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted by user.[/yellow]")
+        sys.exit(1)
+    except ImportError as e:
+        console.print(
+            f"[bold red]Missing ML dependency:[/bold red] {e}\n"
+            "Install with: [cyan]pip install opencv-python-headless scikit-learn pytesseract[/cyan]"
+        )
+        sys.exit(1)
+    except Exception as e:
+        console.print(f"[bold red]ML Analyze failed:[/bold red] {e}")
         if verbose:
             import traceback
             traceback.print_exc()
