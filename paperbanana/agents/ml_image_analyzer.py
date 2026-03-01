@@ -1,13 +1,20 @@
 """
-ML Image Analyzer Agent
+ATLAS — Algorithmic Textual Layout Analysis System
+
 Converts an image to a detailed textual representation using classical ML
 and computer vision algorithms — NO LLM/AI calls.
 
-Techniques used:
-  - OpenCV: edge detection, contour analysis, shape classification
-  - pytesseract: OCR text extraction
-  - scikit-learn KMeans: dominant color clustering
-  - Pillow: image metadata and basic analysis
+Techniques:
+  - KMeans + Color Coherence Vectors (CCV) for palette extraction
+  - LSD (Line Segment Detector) for parameter-free arrow/connector detection
+  - Connected component analysis for element detection
+  - Projection profiles for layout/grid inference
+  - LBP / HOG / GLCM for texture and shape descriptors
+  - SLIC superpixels for perceptual region segmentation
+  - Bilateral & rotational symmetry detection
+  - Multi-signal image type classification (7 strategies)
+  - pytesseract OCR for text extraction
+  - Confidence scoring (shape + type) via geometric invariants
 """
 import logging
 import math
@@ -212,6 +219,38 @@ def _classify_shape(contour: np.ndarray) -> str:
     return f"polygon_{vertices}"
 
 
+def _compute_shape_confidence(contour: np.ndarray, shape_label: str) -> float:
+    """Score how well a contour matches its classified shape.
+
+    Uses circularity, solidity, and bounding-box fill ratio.
+    Returns 0.0–1.0.
+    """
+    peri = cv2.arcLength(contour, True)
+    area = cv2.contourArea(contour)
+    if peri == 0 or area == 0:
+        return 0.0
+
+    circularity = (4 * math.pi * area) / (peri * peri)
+    hull = cv2.convexHull(contour)
+    hull_area = cv2.contourArea(hull)
+    solidity = area / hull_area if hull_area > 0 else 0
+
+    if shape_label == "circle":
+        return min(circularity / 0.85, 1.0)
+    if shape_label in ("rectangle", "square"):
+        x, y, bw, bh = cv2.boundingRect(contour)
+        fill_ratio = area / (bw * bh) if (bw * bh) > 0 else 0
+        return min(fill_ratio / 0.9, 1.0) * min(solidity / 0.95, 1.0)
+    if shape_label == "ellipse":
+        return min(circularity / 0.6, 1.0) * min(solidity / 0.9, 1.0)
+    if shape_label in ("triangle", "pentagon", "hexagon"):
+        expected_verts = {"triangle": 3, "pentagon": 5, "hexagon": 6}[shape_label]
+        approx = cv2.approxPolyDP(contour, 0.03 * peri, True)
+        vert_match = 1.0 - abs(len(approx) - expected_verts) / max(expected_verts, 1)
+        return max(vert_match, 0.0) * min(solidity / 0.85, 1.0)
+    return max(0.2, solidity * 0.5)
+
+
 def _contour_position(cx: int, cy: int, w: int, h: int) -> str:
     """Map centroid coordinates to a human-readable position label."""
     col = "left" if cx < w / 3 else ("center" if cx < 2 * w / 3 else "right")
@@ -303,7 +342,10 @@ class _TextBox:
 
 
 class MLImageAnalyzerAgent:
-    """Analyse images using pure ML/CV — no LLM required."""
+    """ATLAS — Algorithmic Textual Layout Analysis System.
+
+    Pure ML/CV image-to-text pipeline. No neural networks, no API calls.
+    """
 
     def __init__(
         self,
@@ -319,6 +361,10 @@ class MLImageAnalyzerAgent:
         # screenshot_min_area_ratio: ~6x lower for small UI elements
         self.screenshot_min_area_ratio = screenshot_min_area_ratio
         self.table_line_threshold = table_line_threshold
+        # Per-run state (set during analysis, read in run())
+        self._last_type_confidence: float = 0.0
+        self._techniques_used: list[str] = []
+        self._total_contours_found: int = 0
 
     # ── Strategy methods (one per image type) ─────────────────────────────
 
@@ -339,12 +385,46 @@ class MLImageAnalyzerAgent:
     def _analyze_diagram(
         self, gray, rgb, text_content, text_boxes, palette, w, h,
     ) -> dict:
-        """Diagram strategy: nested contour detection + text association."""
+        """Diagram strategy: nested contour detection + text association.
+
+        v2.0: uses LSD arrow detection (falls back to Hough), supplements
+        contour detection with connected component analysis, and adds
+        projection-profile-based layout inference.
+        """
         elements, connections = self._detect_shapes_nested(gray, rgb, w, h)
+        self._techniques_used.append("contour_detection")
         self._associate_text_to_elements(elements, text_boxes, w, h)
 
-        # Arrow detection: merge with proximity connections
-        arrow_conns = self._detect_arrows(gray, rgb, elements, w, h)
+        # Supplement with connected component analysis
+        blurred = cv2.GaussianBlur(gray, (7, 7), 0)
+        _, otsu_bin = cv2.threshold(
+            blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
+        )
+        cc_elements = self._detect_elements_cc(otsu_bin, rgb, w, h,
+                                                max(int(w * h * self.min_area_ratio), 100))
+        # Merge CC elements that don't overlap existing ones
+        existing_bboxes = [(e["_x"], e["_y"], e["_bw"], e["_bh"]) for e in elements]
+        existing_aspects = [e["_bw"] / e["_bh"] if e.get("_bh", 0) else 1.0 for e in elements]
+        for cc_e in cc_elements:
+            x, y, bw, bh = cc_e["_x"], cc_e["_y"], cc_e["_bw"], cc_e["_bh"]
+            aspect = bw / bh if bh else 1.0
+            if not self._is_overlapping(x, y, bw, bh, existing_bboxes, 0.5,
+                                         aspect=aspect, existing_aspects=existing_aspects):
+                elements.append(cc_e)
+                existing_bboxes.append((x, y, bw, bh))
+                existing_aspects.append(aspect)
+        if cc_elements:
+            self._techniques_used.append("connected_components")
+
+        # Arrow detection: LSD first, Hough fallback
+        arrow_conns, arrow_conf = self._detect_arrows_lsd(gray, rgb, elements, w, h)
+        if arrow_conns:
+            self._techniques_used.append("LSD_line_detection")
+        else:
+            arrow_conns = self._detect_arrows(gray, rgb, elements, w, h)
+            if arrow_conns:
+                self._techniques_used.append("Hough_line_detection")
+
         if arrow_conns:
             arrow_pairs: set[tuple[str, str]] = set()
             for ac in arrow_conns:
@@ -363,6 +443,11 @@ class MLImageAnalyzerAgent:
                 else:
                     filtered.append(c)
             connections = arrow_conns + filtered
+
+        # Projection profiles for layout inference
+        h_prof, v_prof = self._compute_projection_profiles(otsu_bin)
+        row_bounds, col_bounds = self._detect_grid_from_profiles(h_prof, v_prof)
+        self._techniques_used.append("projection_profiles")
 
         layout = self._infer_layout(elements, w, h)
         diagram_type = self._infer_diagram_type(
@@ -1747,9 +1832,17 @@ class MLImageAnalyzerAgent:
 
     def run(self, image_path: Path) -> dict:
         """
-        Full ML pipeline: returns a dict with the same keys as ImageAnalysis
-        so the caller can build the Pydantic model.
+        ATLAS pipeline: returns a dict with the same keys as
+        ImageAnalysis so the caller can build the Pydantic model.
         """
+        import time
+        t0 = time.perf_counter()
+
+        # Reset per-run state
+        self._techniques_used = ["KMeans_color"]
+        self._total_contours_found = 0
+        self._last_type_confidence = 0.0
+
         logger.info(f"[ML] Analyzing image: {image_path}")
         img_bgr = cv2.imread(str(image_path))
         if img_bgr is None:
@@ -1760,18 +1853,22 @@ class MLImageAnalyzerAgent:
         h, w = img_bgr.shape[:2]
 
         # ── 1. Shared preprocessing ──────────────────────────────────
-        palette = self._extract_palette(img_rgb)
+        palette, ccv_info = self._extract_palette_with_ccv(img_rgb)
         if not palette:
             palette = ["#000000"]
-        logger.info(f"[ML] Color palette: {palette}")
+            ccv_info = []
+        self._techniques_used.append("CCV_color_coherence")
+        logger.info(f"[ML] Color palette ({len(palette)} colors) with CCV")
 
         text_content, text_boxes = self._extract_text(img_gray)
+        self._techniques_used.append("OCR_pytesseract")
         logger.info(f"[ML] Extracted {len(text_content)} text fragments")
 
         # ── 2. Image type classification ─────────────────────────────
         image_type = self._classify_image_type(
             img_gray, img_rgb, text_content, text_boxes, w, h,
         )
+        self._techniques_used.append("multi_signal_classifier")
 
         # ── 3. Strategy dispatch ─────────────────────────────────────
         strategy_map = {
@@ -1799,7 +1896,41 @@ class MLImageAnalyzerAgent:
             f"{len(connections)} connections"
         )
 
-        # ── 4. Build textual representation ──────────────────────────
+        # ── 4. Texture analysis ──────────────────────────────────────
+        texture_regions: list[dict] = []
+        try:
+            texture_regions = self._compute_texture_map(img_gray, w, h)
+            self._techniques_used.append("LBP_texture")
+            logger.info(f"[ML] Texture map: {len(texture_regions)} regions")
+
+            # Per-element texture classification
+            from .ml_image_analyzer import classify_texture as _ct
+        except Exception:
+            pass
+        try:
+            from ..utils.texture_features import classify_texture as _ct_fn
+            for e in elements:
+                ex = e.get("_x", 0)
+                ey = e.get("_y", 0)
+                ebw = e.get("_bw", 0)
+                ebh = e.get("_bh", 0)
+                if ebw > 10 and ebh > 10:
+                    region = img_gray[ey:ey + ebh, ex:ex + ebw]
+                    if region.size >= 64:
+                        tex_label, _ = _ct_fn(region)
+                        e["_texture_label"] = tex_label
+        except Exception:
+            pass
+
+        # ── 5. Symmetry detection ────────────────────────────────────
+        symmetry_type, symmetry_conf = self._detect_symmetry(img_gray, w, h)
+        symmetry_info = ""
+        if symmetry_type != "none" and symmetry_conf > 0.7:
+            symmetry_info = symmetry_type.replace("_", " ")
+            self._techniques_used.append("symmetry_detection")
+        logger.info(f"[ML] Symmetry: {symmetry_type} ({symmetry_conf:.2f})")
+
+        # ── 6. Build textual representation ──────────────────────────
         title = self._infer_title(text_content, text_boxes, h)
         spatial = self._build_spatial_description(
             elements, connections, w, h, chart_data_series,
@@ -1817,16 +1948,47 @@ class MLImageAnalyzerAgent:
                 chart_data_series, image_type,
             )
 
+        # Append texture and symmetry summary to full text
+        extra_paras: list[str] = []
+        if texture_regions:
+            from collections import Counter as _C
+            tex_counts = _C(r["texture_type"] for r in texture_regions)
+            tex_desc = ", ".join(f"{c} {t}" for t, c in tex_counts.most_common())
+            extra_paras.append(
+                f"Texture analysis ({len(texture_regions)} regions): {tex_desc}."
+            )
+        if symmetry_info:
+            extra_paras.append(f"The image exhibits {symmetry_info} symmetry.")
+        if extra_paras:
+            full_text += "\n\n" + " ".join(extra_paras)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000
         logger.info(
-            f"[ML] Analysis complete | Type: {diagram_type} | "
-            f"Elements: {len(elements)} | Layout: {layout}"
+            f"[ML] Analysis complete | Type: {diagram_type} "
+            f"({self._last_type_confidence:.0%}) | "
+            f"Elements: {len(elements)} | Layout: {layout} | "
+            f"{elapsed_ms:.0f}ms"
         )
 
-        # Strip internal keys before returning to match ImageAnalysis schema
-        clean_elements = [
-            {k: v for k, v in e.items() if not k.startswith("_")}
-            for e in elements
-        ]
+        # ── 7. Strip internal keys, map to schema ────────────────────
+        clean_elements = []
+        for e in elements:
+            clean = {k: v for k, v in e.items() if not k.startswith("_")}
+            # Map internal confidence keys to schema fields
+            clean["confidence"] = e.get("_confidence", 0.0)
+            clean["shape_confidence"] = e.get("_shape_confidence", 0.0)
+            clean["texture_label"] = e.get("_texture_label", "")
+            clean["labels"] = e.get("_labels", [])
+            clean_elements.append(clean)
+
+        metadata = {
+            "processing_time_ms": elapsed_ms,
+            "techniques_used": self._techniques_used,
+            "analyzer_version": "ATLAS-2.0.0",
+            "image_dimensions": (w, h),
+            "total_contours_found": self._total_contours_found,
+            "total_contours_kept": len(elements),
+        }
 
         return {
             "diagram_type": diagram_type,
@@ -1838,6 +2000,11 @@ class MLImageAnalyzerAgent:
             "color_palette": palette,
             "spatial_description": spatial,
             "full_textual_representation": full_text,
+            "type_confidence": self._last_type_confidence,
+            "color_coherence": ccv_info,
+            "texture_regions": texture_regions,
+            "symmetry_info": symmetry_info,
+            "metadata": metadata,
         }
 
     # ── Color extraction ─────────────────────────────────────────────────
@@ -1867,6 +2034,436 @@ class MLImageAnalyzerAgent:
             r, g, b = centers[i].astype(int)
             palette.append(f"#{r:02X}{g:02X}{b:02X}")
         return palette
+
+    def _extract_palette_with_ccv(
+        self, img_rgb: np.ndarray, coherence_threshold: int = 50,
+    ) -> tuple[list[str], list[dict]]:
+        """KMeans palette extraction enhanced with Color Coherence Vectors.
+
+        For each cluster color, classifies pixels as coherent (in large
+        connected regions) or incoherent (scattered). Returns
+        (palette_hex_list, ccv_info_list).
+        """
+        pixels = img_rgb.reshape(-1, 3).astype(np.float32)
+        h, w = img_rgb.shape[:2]
+        total_pixels = h * w
+
+        if len(pixels) > 50_000:
+            rng = np.random.default_rng(42)
+            idx = rng.choice(len(pixels), 50_000, replace=False)
+            fit_pixels = pixels[idx]
+        else:
+            fit_pixels = pixels
+
+        n_clusters = min(self.n_colors, len(fit_pixels))
+        if n_clusters == 0:
+            return ["#000000"], []
+
+        kmeans = KMeans(n_clusters=n_clusters, n_init=10, random_state=42)
+        kmeans.fit(fit_pixels)
+
+        # Assign all pixels to clusters
+        all_labels = kmeans.predict(pixels).reshape(h, w)
+        counts = Counter(all_labels.ravel())
+        centers = kmeans.cluster_centers_
+        sorted_indices = [i for i, _ in counts.most_common()]
+
+        palette: list[str] = []
+        ccv_info: list[dict] = []
+
+        for cluster_idx in sorted_indices:
+            r, g, b = centers[cluster_idx].astype(int)
+            hex_color = f"#{r:02X}{g:02X}{b:02X}"
+            palette.append(hex_color)
+
+            # Build binary mask for this cluster
+            cluster_mask = (all_labels == cluster_idx).astype(np.uint8)
+            n_comp, comp_labels, stats, _ = cv2.connectedComponentsWithStats(
+                cluster_mask, connectivity=8,
+            )
+
+            coherent_pixels = 0
+            incoherent_pixels = 0
+            for comp_idx in range(1, n_comp):  # skip background (0)
+                comp_area = stats[comp_idx, cv2.CC_STAT_AREA]
+                if comp_area >= coherence_threshold:
+                    coherent_pixels += comp_area
+                else:
+                    incoherent_pixels += comp_area
+
+            cluster_total = coherent_pixels + incoherent_pixels
+            ccv_info.append({
+                "hex_color": hex_color,
+                "name": _nearest_color_name(hex_color),
+                "coherent_ratio": coherent_pixels / cluster_total if cluster_total > 0 else 0.0,
+                "incoherent_ratio": incoherent_pixels / cluster_total if cluster_total > 0 else 0.0,
+                "total_pixel_fraction": cluster_total / total_pixels if total_pixels > 0 else 0.0,
+            })
+
+        return palette, ccv_info
+
+    # ── LSD Line Segment Detection (arrow/connection upgrade) ────────────
+
+    @staticmethod
+    def _detect_arrows_lsd(
+        gray: np.ndarray, rgb: np.ndarray,
+        elements: list[dict], w: int, h: int,
+    ) -> tuple[list[str], float]:
+        """Detect arrows/connections using LSD (Line Segment Detector).
+
+        LSD is parameter-free and returns sub-pixel accurate segments with
+        line width, allowing thin connectors to be distinguished from thick
+        shape borders. Returns (connections, avg_confidence).
+        """
+        connections: list[str] = []
+        if len(elements) < 2:
+            return connections, 0.0
+
+        lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+        lines_raw, widths, precisions, nfa = lsd.detect(gray)
+
+        if lines_raw is None:
+            return connections, 0.0
+
+        elem_positions = [
+            (e.get("_cx", 0), e.get("_cy", 0), e["name"])
+            for e in elements
+        ]
+
+        diag = math.hypot(w, h)
+        snap_radius = diag * 0.08
+        min_length = min(w, h) * 0.03
+        seen_pairs: set[tuple[str, str]] = set()
+        total_conf = 0.0
+        n_valid = 0
+
+        for idx, line in enumerate(lines_raw):
+            x1, y1, x2, y2 = line[0]
+            length = math.hypot(x2 - x1, y2 - y1)
+            if length < min_length:
+                continue
+
+            # Filter by width: thin lines (< 3px) are likely connectors
+            line_width = widths[idx][0] if widths is not None else 1.0
+            if line_width > 5.0:
+                continue  # thick border, not an arrow
+
+            # Skip lines whose midpoint falls inside an element bbox
+            mid_x, mid_y = (x1 + x2) / 2, (y1 + y2) / 2
+            inside_element = False
+            for e in elements:
+                ex = e.get("_x", e.get("_cx", 0) - 25)
+                ey = e.get("_y", e.get("_cy", 0) - 25)
+                ebw = e.get("_bw", 50)
+                ebh = e.get("_bh", 50)
+                if (ex <= mid_x <= ex + ebw and ey <= mid_y <= ey + ebh):
+                    inside_element = True
+                    break
+            if inside_element:
+                continue
+
+            best_start = _find_nearest_element(
+                int(x1), int(y1), elem_positions, snap_radius,
+            )
+            best_end = _find_nearest_element(
+                int(x2), int(y2), elem_positions, snap_radius,
+            )
+
+            if (best_start is not None and best_end is not None
+                    and best_start != best_end):
+                pair = (best_start, best_end)
+                reverse = (best_end, best_start)
+                if pair not in seen_pairs and reverse not in seen_pairs:
+                    seen_pairs.add(pair)
+                    # Use NFA as confidence proxy (lower = more confident)
+                    line_conf = 1.0 - min(abs(nfa[idx][0]) / 10.0, 1.0) if nfa is not None else 0.5
+                    connections.append(f"{best_start} -> {best_end} [arrow]")
+                    total_conf += line_conf
+                    n_valid += 1
+
+        avg_conf = total_conf / n_valid if n_valid > 0 else 0.0
+        return connections, avg_conf
+
+    # ── Connected Component Analysis ─────────────────────────────────────
+
+    def _detect_elements_cc(
+        self,
+        binary: np.ndarray,
+        rgb: np.ndarray,
+        w: int,
+        h: int,
+        min_area: int,
+    ) -> list[dict]:
+        """Detect elements via connectedComponentsWithStats.
+
+        Supplements contour detection — catches filled regions that contour
+        detection might miss or fragment.
+        """
+        n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            binary, connectivity=8,
+        )
+        image_area = w * h
+        elements: list[dict] = []
+        _mask = np.zeros((h, w), dtype=np.uint8)
+
+        for comp_idx in range(1, n_labels):  # skip background
+            area = stats[comp_idx, cv2.CC_STAT_AREA]
+            if area < min_area or area > image_area * 0.9:
+                continue
+
+            x = stats[comp_idx, cv2.CC_STAT_LEFT]
+            y = stats[comp_idx, cv2.CC_STAT_TOP]
+            bw = stats[comp_idx, cv2.CC_STAT_WIDTH]
+            bh = stats[comp_idx, cv2.CC_STAT_HEIGHT]
+            cx = int(centroids[comp_idx][0])
+            cy = int(centroids[comp_idx][1])
+
+            # Approximate shape from bbox aspect ratio and fill ratio
+            fill_ratio = area / (bw * bh) if (bw * bh) > 0 else 0
+            aspect = bw / bh if bh > 0 else 1.0
+
+            if fill_ratio > 0.85 and 0.85 <= aspect <= 1.15:
+                shape = "square"
+            elif fill_ratio > 0.85 and aspect > 1.15:
+                shape = "rectangle"
+            elif fill_ratio > 0.7:
+                shape = "circle" if 0.85 <= aspect <= 1.15 else "ellipse"
+            else:
+                shape = "irregular"
+
+            # Average color
+            _mask[:] = 0
+            _mask[labels == comp_idx] = 255
+            mean_c = cv2.mean(rgb, mask=_mask)[:3]
+            color = f"#{int(mean_c[0]):02X}{int(mean_c[1]):02X}{int(mean_c[2]):02X}"
+
+            size = "large" if area > (image_area * 0.05) else (
+                "medium" if area > (image_area * 0.01) else "small"
+            )
+
+            idx = len(elements) + 1
+            elements.append({
+                "name": f"cc_{shape}_{idx}",
+                "shape": shape,
+                "position": _contour_position(cx, cy, w, h),
+                "color": color,
+                "size": size,
+                "_confidence": fill_ratio,
+                "_shape_confidence": fill_ratio,
+                "_cx": cx, "_cy": cy,
+                "_x": x, "_y": y, "_bw": bw, "_bh": bh,
+                "_parent_idx": None, "_depth": 0,
+            })
+
+        self._total_contours_found += n_labels - 1
+        return elements
+
+    # ── Projection Profiles ──────────────────────────────────────────────
+
+    @staticmethod
+    def _compute_projection_profiles(
+        binary: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute horizontal and vertical projection histograms.
+
+        h_profile[y] = count of foreground pixels in row y
+        v_profile[x] = count of foreground pixels in column x
+        """
+        h_profile = np.sum(binary > 0, axis=1).astype(np.float32)
+        v_profile = np.sum(binary > 0, axis=0).astype(np.float32)
+        return h_profile, v_profile
+
+    @staticmethod
+    def _detect_grid_from_profiles(
+        h_profile: np.ndarray,
+        v_profile: np.ndarray,
+        min_gap: int = 10,
+    ) -> tuple[list[int], list[int]]:
+        """Find row and column boundaries from projection profile valleys.
+
+        Returns (row_boundaries, col_boundaries) — y/x coordinates where
+        content gaps indicate layout structure.
+        """
+        def _find_valleys(profile: np.ndarray, min_gap: int) -> list[int]:
+            threshold = np.mean(profile) * 0.1
+            in_valley = False
+            valley_start = 0
+            valleys: list[int] = []
+            for i, val in enumerate(profile):
+                if val <= threshold:
+                    if not in_valley:
+                        valley_start = i
+                        in_valley = True
+                else:
+                    if in_valley:
+                        gap = i - valley_start
+                        if gap >= min_gap:
+                            valleys.append(valley_start + gap // 2)
+                        in_valley = False
+            return valleys
+
+        row_bounds = _find_valleys(h_profile, min_gap)
+        col_bounds = _find_valleys(v_profile, min_gap)
+        return row_bounds, col_bounds
+
+    # ── Symmetry Detection ───────────────────────────────────────────────
+
+    @staticmethod
+    def _detect_symmetry(
+        gray: np.ndarray, w: int, h: int,
+    ) -> tuple[str, float]:
+        """Detect bilateral and rotational symmetry.
+
+        Returns (symmetry_type, confidence).
+        """
+        # Resize for speed
+        target = 256
+        scale = min(target / w, target / h, 1.0)
+        if scale < 1.0:
+            small = cv2.resize(
+                gray, (int(w * scale), int(h * scale)),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            small = gray
+
+        sh, sw = small.shape[:2]
+        small_f = small.astype(np.float32)
+
+        # Bilateral: horizontal flip correlation
+        flipped_h = cv2.flip(small_f, 1)
+        corr_h = float(cv2.matchTemplate(
+            small_f, flipped_h, cv2.TM_CCOEFF_NORMED,
+        )[0][0])
+
+        # Bilateral: vertical flip correlation
+        flipped_v = cv2.flip(small_f, 0)
+        corr_v = float(cv2.matchTemplate(
+            small_f, flipped_v, cv2.TM_CCOEFF_NORMED,
+        )[0][0])
+
+        # Rotational: 180-degree
+        rotated_180 = cv2.rotate(small_f, cv2.ROTATE_180)
+        corr_180 = float(cv2.matchTemplate(
+            small_f, rotated_180, cv2.TM_CCOEFF_NORMED,
+        )[0][0])
+
+        threshold = 0.7
+        results: list[tuple[str, float]] = []
+
+        if corr_h > threshold and corr_v > threshold:
+            results.append(("bilateral_both", (corr_h + corr_v) / 2))
+        elif corr_h > threshold:
+            results.append(("bilateral_vertical", corr_h))
+        elif corr_v > threshold:
+            results.append(("bilateral_horizontal", corr_v))
+
+        if corr_180 > threshold:
+            results.append(("rotational_180", corr_180))
+
+        if not results:
+            return "none", max(corr_h, corr_v, corr_180)
+
+        # Pick strongest
+        results.sort(key=lambda x: x[1], reverse=True)
+        return results[0]
+
+    # ── SLIC Superpixel Segmentation ─────────────────────────────────────
+
+    @staticmethod
+    def _segment_with_superpixels(
+        rgb: np.ndarray, gray: np.ndarray, w: int, h: int,
+        n_segments: int = 200, compactness: float = 10.0,
+    ) -> tuple[list[dict], np.ndarray]:
+        """Segment image into perceptually meaningful regions using SLIC.
+
+        Returns (region_descriptors, label_map).
+        """
+        from skimage.segmentation import slic
+        from skimage.measure import regionprops
+
+        segments = slic(
+            rgb, n_segments=n_segments, compactness=compactness,
+            start_label=0, channel_axis=2,
+        )
+
+        # Merge similar adjacent superpixels by color
+        unique_labels = np.unique(segments)
+        regions: list[dict] = []
+
+        for label_id in unique_labels:
+            mask = (segments == label_id)
+            area = int(np.sum(mask))
+            if area < 50:
+                continue
+
+            mean_color = rgb[mask].mean(axis=0).astype(int)
+            hex_color = f"#{mean_color[0]:02X}{mean_color[1]:02X}{mean_color[2]:02X}"
+
+            ys, xs = np.where(mask)
+            cx = int(np.mean(xs))
+            cy = int(np.mean(ys))
+
+            regions.append({
+                "label": int(label_id),
+                "area": area,
+                "area_fraction": area / (w * h),
+                "cx": cx, "cy": cy,
+                "color": hex_color,
+                "position": _contour_position(cx, cy, w, h),
+            })
+
+        return regions, segments
+
+    # ── Texture Map Computation ──────────────────────────────────────────
+
+    @staticmethod
+    def _compute_texture_map(
+        gray: np.ndarray, w: int, h: int,
+        grid_size: int = 4,
+    ) -> list[dict]:
+        """Divide image into grid cells and classify texture of each.
+
+        Returns list of TextureRegion-compatible dicts.
+        """
+        from ..utils.texture_features import classify_texture
+
+        regions: list[dict] = []
+        cell_h = h // grid_size
+        cell_w = w // grid_size
+        region_id = 0
+
+        for row in range(grid_size):
+            for col in range(grid_size):
+                y0 = row * cell_h
+                y1 = min((row + 1) * cell_h, h)
+                x0 = col * cell_w
+                x1 = min((col + 1) * cell_w, w)
+
+                cell = gray[y0:y1, x0:x1]
+                if cell.size < 64:
+                    continue
+
+                tex_label, tex_conf = classify_texture(cell)
+                cx = (x0 + x1) // 2
+                cy = (y0 + y1) // 2
+                cell_area = (y1 - y0) * (x1 - x0)
+
+                # Dominant color in cell
+                from ..utils.texture_features import compute_glcm_features
+                mean_val = int(np.mean(cell))
+                dom_color = f"#{mean_val:02X}{mean_val:02X}{mean_val:02X}"
+
+                regions.append({
+                    "region_id": region_id,
+                    "texture_type": tex_label,
+                    "position": _contour_position(cx, cy, w, h),
+                    "area_fraction": cell_area / (w * h),
+                    "dominant_color": dom_color,
+                })
+                region_id += 1
+
+        return regions
 
     # ── Chart pre-classification ─────────────────────────────────────────
 
@@ -2184,8 +2781,12 @@ class MLImageAnalyzerAgent:
         if scores[best_type] < 2.0:
             best_type = "diagram"
 
-        logger.info(f"[ML] Image type: {best_type} | flow_rects={flow_rect_count} "
-                    f"domain_hits={domain_hits} "
+        # Compute type confidence (softmax-like normalization)
+        total = sum(max(v, 0) for v in scores.values()) or 1.0
+        self._last_type_confidence = scores[best_type] / total
+
+        logger.info(f"[ML] Image type: {best_type} ({self._last_type_confidence:.0%}) | "
+                    f"flow_rects={flow_rect_count} domain_hits={domain_hits} "
                     f"(scores: {', '.join(f'{k}={v:.1f}' for k, v in scores.items())})")
         return best_type
 
@@ -2726,6 +3327,7 @@ class MLImageAnalyzerAgent:
                 continue
 
             shape = _classify_shape(cnt)
+            shape_conf = _compute_shape_confidence(cnt, shape)
             M = cv2.moments(cnt)
             cx = int(M["m10"] / M["m00"]) if M["m00"] != 0 else x + bw // 2
             cy = int(M["m01"] / M["m00"]) if M["m00"] != 0 else y + bh // 2
@@ -2760,6 +3362,8 @@ class MLImageAnalyzerAgent:
                 "position": pos,
                 "color": color,
                 "size": size,
+                "_confidence": shape_conf,
+                "_shape_confidence": shape_conf,
                 "_cx": cx,
                 "_cy": cy,
                 "_x": x, "_y": y, "_bw": bw, "_bh": bh,

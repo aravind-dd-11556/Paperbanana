@@ -55,6 +55,40 @@ class ImageAnalysisElement(BaseModel):
     position: str
     color: str = ""
     size: str = ""
+    confidence: float = 0.0
+    shape_confidence: float = 0.0
+    texture_label: str = ""
+    feature_vector: list[float] = []
+    symmetry: str = ""
+    labels: list[str] = []
+
+
+class AnalysisMetadata(BaseModel):
+    """Per-analysis metadata: timing, technique breakdown, version."""
+    processing_time_ms: float = 0.0
+    techniques_used: list[str] = []
+    analyzer_version: str = "ATLAS-2.0.0"
+    image_dimensions: tuple[int, int] = (0, 0)
+    total_contours_found: int = 0
+    total_contours_kept: int = 0
+
+
+class ColorCoherenceInfo(BaseModel):
+    """Color Coherence Vector summary for one palette color."""
+    hex_color: str
+    name: str
+    coherent_ratio: float = 0.0
+    incoherent_ratio: float = 0.0
+    total_pixel_fraction: float = 0.0
+
+
+class TextureRegion(BaseModel):
+    """A region with uniform texture characteristics."""
+    region_id: int
+    texture_type: str
+    position: str
+    area_fraction: float
+    dominant_color: str
 
 
 class ImageAnalysis(BaseModel):
@@ -67,6 +101,12 @@ class ImageAnalysis(BaseModel):
     color_palette: list[str]
     spatial_description: str
     full_textual_representation: str
+    type_confidence: float = 0.0
+    color_coherence: list[ColorCoherenceInfo] = []
+    texture_regions: list[TextureRegion] = []
+    symmetry_info: str = ""
+    metadata: AnalysisMetadata | None = None
+    comparison_metrics: dict[str, float] = {}
 
 
 class NEETDiagramDescription(BaseModel):

@@ -18,7 +18,7 @@ Usage examples:
   python main.py --mode analyze --input diagram.png
   python main.py --mode analyze --input chart.jpg --output ./outputs/
 
-  # ML Analyze mode — extract textual representation using ML algorithms (no AI)
+  # ATLAS mode — extract textual representation using pure ML/CV (no AI)
   python main.py --mode mlanalyse --input diagram.png
   python main.py --mode mlanalyse --input chart.jpg --verbose
 """
@@ -323,8 +323,8 @@ def _run_mlanalyse(input_file, output_dir, verbose):
 
     console.print(
         Panel(
-            "[bold yellow]PaperBanana ML Analyze[/bold yellow]  |  "
-            "Image → Text via ML Algorithms (OpenCV + OCR + KMeans)",
+            "[bold yellow]ATLAS[/bold yellow]  |  "
+            "Algorithmic Textual Layout Analysis System (pure ML/CV)",
             expand=False,
         )
     )
@@ -344,6 +344,22 @@ def _run_mlanalyse(input_file, output_dir, verbose):
         analyzer = MLImageAnalyzerAgent()
         result = analyzer.run(input_file)
 
+        from paperbanana.models.schemas import (  # noqa: PLC0415
+            AnalysisMetadata, ColorCoherenceInfo, TextureRegion,
+        )
+
+        # Build metadata if available
+        meta_raw = result.get("metadata")
+        metadata = None
+        if meta_raw:
+            metadata = AnalysisMetadata(**meta_raw)
+
+        # Build CCV info
+        ccv_list = [ColorCoherenceInfo(**c) for c in result.get("color_coherence", [])]
+
+        # Build texture regions
+        tex_list = [TextureRegion(**t) for t in result.get("texture_regions", [])]
+
         # Build the same Pydantic model for consistency
         analysis = ImageAnalysis(
             diagram_type=result["diagram_type"],
@@ -355,6 +371,11 @@ def _run_mlanalyse(input_file, output_dir, verbose):
             color_palette=result["color_palette"],
             spatial_description=result["spatial_description"],
             full_textual_representation=result["full_textual_representation"],
+            type_confidence=result.get("type_confidence", 0.0),
+            color_coherence=ccv_list,
+            texture_regions=tex_list,
+            symmetry_info=result.get("symmetry_info", ""),
+            metadata=metadata,
         )
 
         # Save JSON output
@@ -367,39 +388,57 @@ def _run_mlanalyse(input_file, output_dir, verbose):
         json_path.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
 
         # Display results
+        method_desc = "OpenCV + KMeans + OCR (no AI/LLM)"
+        if metadata and metadata.techniques_used:
+            method_desc = " + ".join(metadata.techniques_used[:6])
+        time_str = ""
+        if metadata:
+            time_str = f"\n[bold]Time:[/bold]    {metadata.processing_time_ms:.0f}ms"
+        conf_str = ""
+        if analysis.type_confidence > 0:
+            conf_str = f" ({analysis.type_confidence:.0%})"
+        sym_str = ""
+        if analysis.symmetry_info:
+            sym_str = f"\n[bold]Symmetry:[/bold] {analysis.symmetry_info}"
+
         console.print(
             Panel(
-                f"[bold green]ML Analysis Complete![/bold green]\n"
-                f"[bold]Method:[/bold]  OpenCV + KMeans + OCR (no AI/LLM)\n"
-                f"[bold]Type:[/bold]    {analysis.diagram_type}\n"
+                f"[bold green]ATLAS Analysis Complete![/bold green]\n"
+                f"[bold]Method:[/bold]  {method_desc}\n"
+                f"[bold]Type:[/bold]    {analysis.diagram_type}{conf_str}\n"
                 f"[bold]Title:[/bold]   {analysis.title}\n"
                 f"[bold]Layout:[/bold]  {analysis.layout}\n"
                 f"[bold]Elements:[/bold] {len(analysis.elements)}\n"
                 f"[bold]Connections:[/bold] {len(analysis.connections)}\n"
                 f"[bold]OCR texts:[/bold] {len(analysis.text_content)}\n"
-                f"[bold]Colors:[/bold]  {', '.join(analysis.color_palette[:6])}\n"
+                f"[bold]Colors:[/bold]  {', '.join(analysis.color_palette[:6])}"
+                f"{sym_str}{time_str}\n"
                 f"[bold]Saved:[/bold]   [cyan]{json_path}[/cyan]",
                 expand=False,
             )
         )
 
         # Print full textual representation
-        console.print("\n[bold]Full Textual Representation (ML):[/bold]\n")
+        console.print("\n[bold]Full Textual Representation (ATLAS):[/bold]\n")
         console.print(Panel(analysis.full_textual_representation, expand=True))
 
         # Print elements table
         if analysis.elements:
-            table = Table(title="Detected Elements (Contour Analysis)", show_lines=True)
+            table = Table(title="Detected Elements (ATLAS)", show_lines=True)
             table.add_column("#", style="dim", width=4)
             table.add_column("Name", style="bold")
             table.add_column("Shape")
             table.add_column("Position")
             table.add_column("Color")
             table.add_column("Size")
+            table.add_column("Conf", justify="right")
+            table.add_column("Texture")
             for i, elem in enumerate(analysis.elements, 1):
+                conf = f"{elem.confidence:.0%}" if elem.confidence > 0 else ""
                 table.add_row(
                     str(i), elem.name, elem.shape,
                     elem.position, elem.color, elem.size,
+                    conf, elem.texture_label,
                 )
             console.print(table)
 
@@ -425,7 +464,7 @@ def _run_mlanalyse(input_file, output_dir, verbose):
         )
         sys.exit(1)
     except Exception as e:
-        console.print(f"[bold red]ML Analyze failed:[/bold red] {e}")
+        console.print(f"[bold red]ATLAS failed:[/bold red] {e}")
         if verbose:
             import traceback
             traceback.print_exc()
